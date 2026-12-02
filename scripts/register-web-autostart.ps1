@@ -76,7 +76,14 @@ try {
 
     & $exePath --test-config
     if ($LASTEXITCODE -ne 0) {
-        Write-Host "[오류] web-config.json 검증 실패(코드 $LASTEXITCODE)" -ForegroundColor Red
+        if ($LASTEXITCODE -eq -2147450730 -or $LASTEXITCODE -eq 2147516566) {
+            Write-Host "[오류] 호환되는 .NET 9+ ASP.NET Core 런타임이 설치되어 있지 않습니다 (0x80008096)." -ForegroundColor Red
+            Write-Host "  관리자 PowerShell에서 아래 명령으로 런타임을 설치하거나 '0_앱_빌드_및_설치.bat'으로 다시 빌드하세요:" -ForegroundColor Yellow
+            Write-Host "  winget install -e --id Microsoft.DotNet.Runtime.9; winget install -e --id Microsoft.DotNet.AspNetCore.9" -ForegroundColor Yellow
+        }
+        else {
+            Write-Host "[오류] web-config.json 검증 실패(코드 $LASTEXITCODE)" -ForegroundColor Red
+        }
         exit 1
     }
 
@@ -100,8 +107,17 @@ try {
     }
 
     $action = New-ScheduledTaskAction -Execute $exePath -WorkingDirectory $webDir
-    $trigger = New-ScheduledTaskTrigger -AtStartup
-    $trigger.Delay = 'PT5S'
+    $startupTrigger = New-ScheduledTaskTrigger -AtStartup
+    $startupTrigger.Delay = 'PT5S'
+    $logonTrigger = New-ScheduledTaskTrigger -AtLogOn
+    $logonTrigger.Delay = 'PT5S'
+    # MultipleInstances IgnoreNew와 조합해 이미 실행 중이면 무시하고, 중지된 경우 5분 내 자동 복구
+    $watchdogTrigger = New-ScheduledTaskTrigger `
+        -Once `
+        -At (Get-Date).AddMinutes(1) `
+        -RepetitionInterval (New-TimeSpan -Minutes 5) `
+        -RepetitionDuration (New-TimeSpan -Days 3650)
+    $triggers = @($startupTrigger, $logonTrigger, $watchdogTrigger)
 
     $principal = New-ScheduledTaskPrincipal `
         -UserId "NT AUTHORITY\SYSTEM" `
@@ -120,12 +136,12 @@ try {
     Register-ScheduledTask `
         -TaskName $taskName `
         -Action $action `
-        -Trigger $trigger `
+        -Trigger $triggers `
         -Principal $principal `
         -Settings $settings `
         -Description "모바일 원클릭 전원 제어 웹 서버(RemotePowerWeb)" | Out-Null
 
-    Write-Host "[작업 등록 완료] '$taskName'" -ForegroundColor Green
+    Write-Host "[작업 등록 완료] '$taskName' (부팅·로그인·5분 감시 자동 복구)" -ForegroundColor Green
 
     if ([string]::IsNullOrWhiteSpace($TargetUser)) {
         $TargetUser = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName
@@ -167,7 +183,12 @@ try {
     Start-Sleep -Seconds 3
 
     $taskInfo = Get-ScheduledTask -TaskName $taskName
-    Write-Host "현재 작업 상태: $($taskInfo.State)" -ForegroundColor Cyan
+    $taskRunInfo = Get-ScheduledTaskInfo -TaskName $taskName
+    Write-Host "현재 작업 상태: $($taskInfo.State) (LastTaskResult=$($taskRunInfo.LastTaskResult))" -ForegroundColor Cyan
+    if ($taskInfo.State -ne 'Running' -and ($taskRunInfo.LastTaskResult -eq 2147516566 -or $taskRunInfo.LastTaskResult -eq -2147450730)) {
+        Write-Host "[경고] SYSTEM 계정에서 .NET 9+ ASP.NET Core 런타임을 찾지 못했습니다 (0x80008096)." -ForegroundColor Red
+        Write-Host "  관리자 PowerShell에서 설치: winget install -e --id Microsoft.DotNet.Runtime.9; winget install -e --id Microsoft.DotNet.AspNetCore.9" -ForegroundColor Yellow
+    }
 
     try {
         $health = Invoke-RestMethod -Uri "http://127.0.0.1:$port/api/health" -TimeoutSec 3

@@ -43,10 +43,10 @@
 ### 1단계. Windows PC 준비 (필수)
 저장소 폴더 안에서 아래 순서대로 실행합니다.
 
-1. **`0_앱_빌드_및_설치.bat`**: .NET 9 SDK 확인 및 `RemotePowerWeb.exe` 빌드
+1. **`0_앱_빌드_및_설치.bat`**: .NET 9+ SDK 확인 및 `RemotePowerWeb.exe` 빌드 *(상위 .NET 10+ 런타임 자동 호환 `RollForward=Major` 포함)*
 2. **`1_Windows_WOL_설정(관리자).bat`**: 유선 랜 WoL 활성화 및 Windows 빠른 시작(`HiberbootEnabled`) 해제
 3. **`2_폰_원클릭_웹_설정.bat`**: 포트(`18080`) 및 랜덤 `ApiToken` 생성 (`web-config.json`) — 표시되는 **PC 내부 IP**와 **`ApiToken`**을 메모해 두세요.
-4. **`3_웹_자동실행_방화벽_등록(관리자).bat`**: 방화벽 개방, 부팅 자동 실행(`PCRemotePowerWeb`) 및 `LaunchAntigravityForUser` 등록
+4. **`3_웹_자동실행_방화벽_등록(관리자).bat`**: 방화벽 개방, 부팅·로그인·5분 감시 자동 복구(`PCRemotePowerWeb`) 및 `LaunchAntigravityForUser` 등록
 
 ### 2단계. VPN 없이 외부 HTTPS 연결하기 (사용 환경에 따라 택 1)
 
