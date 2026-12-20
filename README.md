@@ -32,6 +32,7 @@
 ### 3. Windows PC 백엔드 & 원클릭 설치 스크립트
 - `PowerCore/`, `RemotePowerWeb/`: Windows 부팅 시 자동 실행되는 원클릭 웹/API 서버 (`CORS`, `PNA`, `CF-Connecting-IP` 지원)
 - `0_앱_빌드_및_설치.bat` ~ `4_Cloudflare_터널_외부접속_설정(관리자).bat`: Windows PC 원클릭 설치·설정 스크립트
+- `optional_RustDesk_원격제어_설정(관리자).bat`: 오픈소스 **RustDesk** 원격 화면 제어 자동 설치·ID 확인 (VPN 불필요, Chrome 원격 데스크톱 대체 추천)
 - `optional_디스코드_봇_설정.bat`, `optional_Tailscale_원격데스크톱_설정(관리자).bat`: 선택 기능
 
 ---

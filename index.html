@@ -627,6 +627,23 @@
         </div>
       </div>
 
+      <div class="field-grid-2">
+        <div class="field-row">
+          <label class="field-label" for="inputRemoteApp">원격 제어 앱</label>
+          <select id="inputRemoteApp">
+            <option value="rustdesk">RustDesk (추천 · VPN 불필요)</option>
+            <option value="crd">Chrome 원격 데스크톱</option>
+          </select>
+        </div>
+        <div id="rustdeskIdRow" class="field-row">
+          <label class="field-label" for="inputRustDeskId">
+            <span>RustDesk PC ID</span>
+            <a href="https://rustdesk.com/download" target="_blank" rel="noopener noreferrer" style="color:var(--cyan); font-weight:600; text-decoration:none;">앱 받기 ↗</a>
+          </label>
+          <input id="inputRustDeskId" type="text" inputmode="numeric" placeholder="예: 123456789 (선택)" maxlength="24" />
+        </div>
+      </div>
+
       <div class="btn-row">
         <button id="btnSaveConfig" type="button" class="btn-primary">💾 저장 후 상태 조회</button>
         <button id="btnCopyShareLink" type="button" class="btn-secondary">🔗 주소 복사</button>
@@ -687,10 +704,10 @@
         <div class="sub">원격으로 작업 앱 즉시 기동</div>
       </button>
 
-      <a id="btnChromeRemote" class="power-btn act-crd" href="https://remotedesktop.google.com/access" target="_blank" rel="noopener noreferrer">
+      <a id="btnChromeRemote" class="power-btn act-crd" href="rustdesk://" rel="noopener noreferrer">
         <div class="crd-left">
-          <div class="icon-row">🖥️ Chrome 원격 데스크톱 연결</div>
-          <div class="sub">스마트폰으로 PC 화면 바로 조작 (앱/웹 열기)</div>
+          <div id="remoteBtnTitle" class="icon-row">🖥️ RustDesk 원격 연결</div>
+          <div id="remoteBtnSub" class="sub">VPN 없이 고화질 화면 제어 · 설정에서 PC ID 입력 가능</div>
         </div>
         <span class="crd-pill">연결 ↗</span>
       </a>
@@ -779,7 +796,9 @@
         token: 'pc_remote_token',
         pcName: 'pc_remote_pc_name',
         oneClick: 'pc_remote_oneclick',
-        syncTopic: 'pc_remote_sync_topic'
+        syncTopic: 'pc_remote_sync_topic',
+        remoteApp: 'pc_remote_app',
+        rustdeskId: 'pc_remote_rustdesk_id'
       };
 
       const ENDPOINTS = {
@@ -812,9 +831,57 @@
         pcName: '',
         oneClick: false,
         syncTopic: '',
+        remoteApp: 'rustdesk',
+        rustdeskId: '',
         deferredPrompt: null,
         pendingAction: null
       };
+
+      function sanitizeRustDeskId(raw) {
+        return (raw || '').replace(/[\s-]+/g, '').replace(/[^a-zA-Z0-9._]/g, '').slice(0, 24);
+      }
+
+      function buildRemoteLink() {
+        const isAndroid = /Android/i.test(navigator.userAgent || '');
+        if (state.remoteApp === 'crd') {
+          if (isAndroid) {
+            return {
+              href: 'intent://remotedesktop.google.com/access#Intent;scheme=https;package=com.google.chromeremotedesktop;S.browser_fallback_url=https%3A%2F%2Fremotedesktop.google.com%2Faccess;end',
+              openNewTab: false,
+              title: '🖥️ Chrome 원격 데스크톱 연결',
+              sub: '스마트폰으로 PC 화면 바로 조작 (앱/웹 열기)',
+              toast: '🖥️ Chrome 원격 데스크톱을 여는 중입니다...'
+            };
+          }
+          return {
+            href: 'https://remotedesktop.google.com/access',
+            openNewTab: true,
+            title: '🖥️ Chrome 원격 데스크톱 연결',
+            sub: '스마트폰으로 PC 화면 바로 조작 (앱/웹 열기)',
+            toast: '🖥️ Chrome 원격 데스크톱을 여는 중입니다...'
+          };
+        }
+
+        const cleanId = sanitizeRustDeskId(state.rustdeskId);
+        const path = cleanId ? `connection/new/${encodeURIComponent(cleanId)}` : '';
+        const fallback = encodeURIComponent('https://rustdesk.com/download');
+        if (isAndroid) {
+          return {
+            href: `intent://${path}#Intent;scheme=rustdesk;package=com.carriez.flutter_hbb;S.browser_fallback_url=${fallback};end`,
+            openNewTab: false,
+            title: '🖥️ RustDesk 원격 연결',
+            sub: cleanId ? `PC ID ${cleanId} 로 바로 연결 (VPN 불필요)` : '앱 실행 · ⚙️ 서버 설정에서 PC ID 입력 시 원클릭 직결',
+            toast: cleanId ? `🖥️ RustDesk로 PC(${cleanId})에 연결하는 중입니다...` : '🖥️ RustDesk 앱을 여는 중입니다...'
+          };
+        }
+        return {
+          href: cleanId ? `rustdesk://${path}` : 'rustdesk://',
+          openNewTab: false,
+          title: '🖥️ RustDesk 원격 연결',
+          sub: cleanId ? `PC ID ${cleanId} 로 바로 연결 (VPN 불필요)` : '앱 실행 · ⚙️ 서버 설정에서 PC ID 입력 시 원클릭 직결',
+          toast: cleanId ? `🖥️ RustDesk로 PC(${cleanId})에 연결하는 중입니다...` : '🖥️ RustDesk 앱을 여는 중입니다... (미설치 시 설정 → 앱 받기)'
+        };
+      }
 
       function sanitizeUrl(raw) {
         const trimmed = (raw || '').trim().replace(/\/+$/, '');
@@ -933,6 +1000,16 @@
           localStorage.setItem(STORAGE_KEYS.syncTopic, qSync.trim().slice(0, 64));
           imported = true;
         }
+        const qRemote = params.get('remote');
+        if (qRemote === 'rustdesk' || qRemote === 'crd') {
+          localStorage.setItem(STORAGE_KEYS.remoteApp, qRemote);
+          imported = true;
+        }
+        const qRustDesk = sanitizeRustDeskId(params.get('rustdesk'));
+        if (qRustDesk) {
+          localStorage.setItem(STORAGE_KEYS.rustdeskId, qRustDesk);
+          imported = true;
+        }
 
         if (imported && window.history && window.history.replaceState) {
           const remainingHash = hashParams.toString();
@@ -946,6 +1023,8 @@
         state.pcName = localStorage.getItem(STORAGE_KEYS.pcName) || '';
         state.oneClick = localStorage.getItem(STORAGE_KEYS.oneClick) === 'true';
         state.syncTopic = localStorage.getItem(STORAGE_KEYS.syncTopic) || '';
+        state.remoteApp = localStorage.getItem(STORAGE_KEYS.remoteApp) === 'crd' ? 'crd' : 'rustdesk';
+        state.rustdeskId = sanitizeRustDeskId(localStorage.getItem(STORAGE_KEYS.rustdeskId) || '');
         return imported;
       }
 
@@ -954,6 +1033,22 @@
         el('inputPcName').value = state.pcName;
         el('inputServerUrl').value = state.serverUrl;
         el('inputToken').value = state.token;
+        el('inputRemoteApp').value = state.remoteApp;
+        el('inputRustDeskId').value = state.rustdeskId;
+        el('rustdeskIdRow').classList.toggle('hidden', state.remoteApp !== 'rustdesk');
+
+        const remoteInfo = buildRemoteLink();
+        const crdLink = el('btnChromeRemote');
+        if (crdLink) {
+          crdLink.href = remoteInfo.href;
+          if (remoteInfo.openNewTab) {
+            crdLink.setAttribute('target', '_blank');
+          } else {
+            crdLink.removeAttribute('target');
+          }
+          el('remoteBtnTitle').textContent = remoteInfo.title;
+          el('remoteBtnSub').textContent = remoteInfo.sub;
+        }
 
         el('modeBadge').textContent = state.mode === 'relay' ? '중계기(WoL)' : 'PC 직접';
         el('pcTitleLabel').textContent = state.pcName
@@ -1299,15 +1394,24 @@
           state.mode = el('inputMode').value === 'direct' ? 'direct' : 'relay';
           state.token = tok;
           state.pcName = el('inputPcName').value.trim().slice(0, 40);
+          state.remoteApp = el('inputRemoteApp').value === 'crd' ? 'crd' : 'rustdesk';
+          state.rustdeskId = sanitizeRustDeskId(el('inputRustDeskId').value);
 
           localStorage.setItem(STORAGE_KEYS.serverUrl, state.serverUrl);
           localStorage.setItem(STORAGE_KEYS.mode, state.mode);
           localStorage.setItem(STORAGE_KEYS.token, state.token);
           localStorage.setItem(STORAGE_KEYS.pcName, state.pcName);
+          localStorage.setItem(STORAGE_KEYS.remoteApp, state.remoteApp);
+          localStorage.setItem(STORAGE_KEYS.rustdeskId, state.rustdeskId);
 
           syncFormAndUi();
           toggleConfig(false);
           refreshStatus();
+        });
+
+        el('inputRemoteApp').addEventListener('change', () => {
+          const isRustDesk = el('inputRemoteApp').value !== 'crd';
+          el('rustdeskIdRow').classList.toggle('hidden', !isRustDesk);
         });
 
         el('btnResetConfig').addEventListener('click', () => {
@@ -1318,6 +1422,8 @@
           state.pcName = '';
           state.oneClick = false;
           state.syncTopic = '';
+          state.remoteApp = 'rustdesk';
+          state.rustdeskId = '';
           syncFormAndUi();
           refreshStatus();
           setResultMessage('ℹ️ 저장된 서버 연결 정보를 모두 초기화했습니다.');
@@ -1335,6 +1441,10 @@
           shareUrl.searchParams.set('mode', el('inputMode').value || state.mode);
           const pcNameVal = (el('inputPcName').value || state.pcName).trim();
           if (pcNameVal) shareUrl.searchParams.set('name', pcNameVal);
+          const remoteAppVal = el('inputRemoteApp').value === 'crd' ? 'crd' : 'rustdesk';
+          shareUrl.searchParams.set('remote', remoteAppVal);
+          const rdIdVal = sanitizeRustDeskId(el('inputRustDeskId').value || state.rustdeskId);
+          if (remoteAppVal === 'rustdesk' && rdIdVal) shareUrl.searchParams.set('rustdesk', rdIdVal);
 
           try {
             await navigator.clipboard.writeText(shareUrl.toString());
@@ -1357,13 +1467,9 @@
 
         const crdLink = el('btnChromeRemote');
         if (crdLink) {
-          const isAndroid = /Android/i.test(navigator.userAgent || '');
-          if (isAndroid) {
-            crdLink.href = 'intent://remotedesktop.google.com/access#Intent;scheme=https;package=com.google.chromeremotedesktop;S.browser_fallback_url=https%3A%2F%2Fremotedesktop.google.com%2Faccess;end';
-            crdLink.removeAttribute('target');
-          }
           crdLink.addEventListener('click', () => {
-            setResultMessage('🖥️ Chrome 원격 데스크톱을 여는 중입니다...');
+            const info = buildRemoteLink();
+            setResultMessage(info.toast);
           });
         }
 

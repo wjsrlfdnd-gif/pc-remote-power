@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pc-remote-power-v7';
+const CACHE_NAME = 'pc-remote-power-v8';
 const APP_SHELL_ASSETS = [
   './',
   './index.html',
