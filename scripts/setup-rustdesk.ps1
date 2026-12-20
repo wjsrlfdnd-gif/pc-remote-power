@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
     VPN이나 포트포워딩 없이 Chrome 원격 데스크톱보다 쾌적하게 PC 화면을 원격 제어할 수 있는
-    오픈소스 RustDesk를 자동 설치하고, 이 PC의 RustDesk ID를 확인·복사합니다.
+    오픈소스 RustDesk를 GitHub 공식 릴리스에서 자동 다운로드·설치하고, 이 PC의 RustDesk ID를 확인·복사합니다.
 #>
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -11,6 +11,7 @@ $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 )
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
+$toolsDir = Join-Path $projectRoot "tools"
 $logDir = Join-Path $projectRoot "logs"
 $setupLogPath = Join-Path $logDir "rustdesk-setup.log"
 
@@ -21,7 +22,21 @@ if (-not $isAdmin) {
         $proc = Start-Process -FilePath "powershell.exe" -ArgumentList $argList -Verb RunAs -Wait -PassThru
         if (Test-Path $setupLogPath) {
             Write-Host ""
-            Get-Content -Path $setupLogPath -Encoding UTF8 | Select-Object -Last 30 | ForEach-Object { Write-Host $_ }
+            $lines = Get-Content -Path $setupLogPath -Encoding UTF8
+            $startIdx = -1
+            $endIdx = $lines.Count
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+                if ($lines[$i] -match '^\*{10,}$') {
+                    if ($startIdx -lt 0 -and $i -gt 2) { $startIdx = $i + 1 }
+                    elseif ($startIdx -ge 0) { $endIdx = $i; break }
+                }
+            }
+            if ($startIdx -ge 0 -and $endIdx -gt $startIdx) {
+                $lines[$startIdx..($endIdx - 1)] | ForEach-Object { Write-Host $_ }
+            }
+            else {
+                $lines | Select-Object -Last 30 | ForEach-Object { Write-Host $_ }
+            }
         }
         exit $proc.ExitCode
     }
@@ -46,6 +61,50 @@ function Find-RustDeskExe {
     return $null
 }
 
+function Install-RustDeskFromGitHub {
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
+    if (-not (Test-Path $toolsDir)) { New-Item -ItemType Directory -Path $toolsDir -Force | Out-Null }
+
+    $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "aarch64" } else { "x86_64" }
+    Write-Host "[조회] GitHub 공식 저장소에서 최신 RustDesk($arch) 릴리스 확인 중..." -ForegroundColor Cyan
+
+    $rel = Invoke-RestMethod `
+        -Uri "https://api.github.com/repos/rustdesk/rustdesk/releases/latest" `
+        -Headers @{ "User-Agent" = "pc-remote-power-setup" } `
+        -TimeoutSec 15
+
+    $msiAsset = $rel.assets | Where-Object { $_.name -match "${arch}\.msi$" } | Select-Object -First 1
+    $exeAsset = $rel.assets | Where-Object { $_.name -match "${arch}\.exe$" } | Select-Object -First 1
+
+    if ($null -ne $msiAsset) {
+        $msiPath = Join-Path $toolsDir $msiAsset.name
+        Write-Host "[다운로드] $($msiAsset.name) ($([math]::Round($msiAsset.size / 1MB, 1)) MB)..." -ForegroundColor Yellow
+        Invoke-WebRequest -Uri $msiAsset.browser_download_url -OutFile $msiPath -UseBasicParsing -TimeoutSec 120
+        Write-Host "[설치] RustDesk MSI 무인 설치 진행 중..." -ForegroundColor Cyan
+        $msiProc = Start-Process -FilePath "msiexec.exe" -ArgumentList "/i `"$msiPath`" /qn /norestart" -Wait -PassThru
+        if ($msiProc.ExitCode -ne 0 -and $msiProc.ExitCode -ne 3010) {
+            Write-Host "[경고] MSI 설치 종료 코드: $($msiProc.ExitCode)" -ForegroundColor Yellow
+        }
+        Remove-Item -Path $msiPath -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+        if (Find-RustDeskExe) { return $true }
+    }
+
+    if ($null -ne $exeAsset) {
+        $exePath = Join-Path $toolsDir $exeAsset.name
+        Write-Host "[다운로드] $($exeAsset.name) ($([math]::Round($exeAsset.size / 1MB, 1)) MB)..." -ForegroundColor Yellow
+        Invoke-WebRequest -Uri $exeAsset.browser_download_url -OutFile $exePath -UseBasicParsing -TimeoutSec 120
+        Write-Host "[설치] RustDesk EXE 무인 설치 진행 중..." -ForegroundColor Cyan
+        $exeProc = Start-Process -FilePath $exePath -ArgumentList "--silent-install" -Wait -PassThru
+        Start-Sleep -Seconds 3
+        Remove-Item -Path $exePath -Force -ErrorAction SilentlyContinue
+        if (Find-RustDeskExe) { return $true }
+        Write-Host "[경고] EXE 설치 종료 코드: $($exeProc.ExitCode)" -ForegroundColor Yellow
+    }
+
+    return $false
+}
+
 if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
 Start-Transcript -Path $setupLogPath -Force | Out-Null
 try {
@@ -56,20 +115,29 @@ try {
 
     $rdExe = Find-RustDeskExe
     if (-not $rdExe) {
-        Write-Host "[설치] RustDesk가 없어 winget으로 설치를 시도합니다..." -ForegroundColor Yellow
+        $installed = $false
         try {
-            & winget.exe install --source winget --id RustDesk.RustDesk --exact --accept-source-agreements --accept-package-agreements
+            $installed = Install-RustDeskFromGitHub
         }
         catch {
-            Write-Host "[경고] winget 실행 오류: $($_.Exception.Message)" -ForegroundColor Yellow
+            Write-Host "[경고] GitHub 자동 다운로드/설치 실패: $($_.Exception.Message)" -ForegroundColor Yellow
         }
+
+        if (-not $installed) {
+            Write-Host "[시도] winget으로 보조 설치를 시도합니다..." -ForegroundColor Yellow
+            try {
+                & winget.exe install --source winget --id RustDesk.RustDesk --exact --accept-source-agreements --accept-package-agreements
+            }
+            catch {}
+        }
+
         $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
         $rdExe = Find-RustDeskExe
     }
 
     if (-not $rdExe) {
         Write-Host "[안내] 자동 설치에 실패했습니다. 아래 공식 페이지에서 Windows 설치 파일을 받아 실행하세요." -ForegroundColor Red
-        Write-Host "  https://rustdesk.com/download" -ForegroundColor Cyan
+        Write-Host "  https://github.com/rustdesk/rustdesk/releases/latest" -ForegroundColor Cyan
         exit 1
     }
 
@@ -79,7 +147,7 @@ try {
     if ($null -ne $rdSvc) {
         if ($rdSvc.Status -ne "Running") {
             Start-Service -Name "RustDesk" -ErrorAction SilentlyContinue
-            Start-Sleep -Seconds 1
+            Start-Sleep -Seconds 2
         }
         $rdSvc = Get-Service -Name "RustDesk" -ErrorAction SilentlyContinue
         Write-Host "[서비스 상태] RustDesk -> $($rdSvc.Status)" -ForegroundColor Green
@@ -89,13 +157,17 @@ try {
     }
 
     $rdId = ""
-    try {
-        $rawId = (& $rdExe --get-id 2>$null | Out-String).Trim()
-        if ($rawId -match '^[0-9A-Za-z._-]{4,32}$') {
-            $rdId = $rawId
+    for ($attempt = 0; $attempt -lt 5; $attempt++) {
+        try {
+            $rawId = (& $rdExe --get-id 2>$null | Out-String).Trim()
+            if ($rawId -match '^[0-9A-Za-z._-]{4,32}$') {
+                $rdId = $rawId
+                break
+            }
         }
+        catch {}
+        Start-Sleep -Seconds 1
     }
-    catch {}
 
     Write-Host ""
     Write-Host "==================== RustDesk 설정 안내 ====================" -ForegroundColor Yellow
