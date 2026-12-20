@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
+import html
 import http.server
 import ipaddress
 import json
@@ -32,8 +33,10 @@ CONFIG_PATH = BASE_DIR / "relay-config.json"
 TUNNEL_URL_PATH = BASE_DIR / "tunnel-url.txt"
 DEFAULT_PWA_BASE_URL = "https://wjsrlfdnd-gif.github.io/pc-remote-power/"
 DEFAULT_SYNC_SERVER = "https://ntfy.sh"
+DEFAULT_ALLOWED_ORIGIN = "https://wjsrlfdnd-gif.github.io"
 SYNC_HEARTBEAT_SEC = 10800  # 3시간마다 주소 재발행 (ntfy 12시간 캐시 만료 방지)
 TRYCLOUDFLARE_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
+HEX_MAC_RE = re.compile(r"^[0-9a-fA-F]{12}$")
 
 
 def derive_sync_topic(token: str, explicit_topic: str = "") -> str:
@@ -45,6 +48,21 @@ def derive_sync_topic(token: str, explicit_topic: str = "") -> str:
         return ""
     digest = hashlib.sha256(f"pcrp-sync:{clean_token}".encode("utf-8")).hexdigest()[:24]
     return f"pcrp-{digest}"
+
+
+def prompt_port(label: str, default_value: int) -> int:
+    while True:
+        raw = input(f"{label} [기본값: {default_value}]: ").strip()
+        if not raw:
+            return default_value
+        try:
+            port = int(raw)
+        except ValueError:
+            print("  [오류] 숫자만 입력하세요 (1024~65535).")
+            continue
+        if 1024 <= port <= 65535:
+            return port
+        print("  [오류] 포트 범위는 1024~65535 입니다.")
 
 
 def detect_default_broadcast() -> str:
@@ -147,13 +165,13 @@ def ensure_config(force_setup: bool = False) -> dict:
     while not pc_ip:
         pc_ip = input("대상 PC 내부 IP는 필수입니다: ").strip()
 
-    pc_web_port_raw = input(f"대상 PC RemotePowerWeb 포트 [기본값: {default_pc_port}]: ").strip() or default_pc_port
+    pc_web_port = prompt_port("대상 PC RemotePowerWeb 포트", int(default_pc_port))
     pc_web_token = input(f"대상 PC web-config.json의 ApiToken{' [엔터 시 기존 유지]' if default_pc_token else ''}: ").strip() or default_pc_token
     while not pc_web_token:
         pc_web_token = input("대상 PC ApiToken은 필수입니다: ").strip()
 
     broadcast_ip = input(f"공유기 브로드캐스트 IP [기본값: {default_broadcast}]: ").strip() or default_broadcast
-    relay_port_raw = input(f"이 중계 서버가 사용할 포트 [기본값: {default_relay_port}]: ").strip() or default_relay_port
+    relay_port = prompt_port("이 중계 서버가 사용할 포트", int(default_relay_port))
     relay_token = input("폰 접속용 중계기 토큰 [엔터 시 PC ApiToken과 동일, 'auto' 입력 시 랜덤 생성]: ").strip()
     if relay_token.lower() == "auto":
         relay_token = secrets.token_urlsafe(24)
@@ -190,11 +208,13 @@ def ensure_config(force_setup: bool = False) -> dict:
         "pc_name": pc_name,
         "pc_mac": pc_mac,
         "pc_ip": pc_ip,
-        "pc_web_port": int(pc_web_port_raw),
+        "pc_web_port": pc_web_port,
         "pc_web_token": pc_web_token,
         "broadcast_ip": broadcast_ip,
-        "relay_port": int(relay_port_raw),
+        "relay_port": relay_port,
         "relay_token": relay_token,
+        "allow_query_token": bool(existing.get("allow_query_token", False)),
+        "allowed_origins": existing.get("allowed_origins", []),
         "tunnel_mode": tunnel_mode,
         "cloudflare_tunnel_token": cloudflare_tunnel_token,
         "public_url": public_url,
@@ -212,9 +232,9 @@ def ensure_config(force_setup: bool = False) -> dict:
     return cfg
 
 
-def send_magic_packet(mac_str: str, broadcast_ip: str) -> None:
+def send_magic_packet(mac_str: str, broadcast_ip: str, repeats: int = 3, interval: float = 0.15) -> None:
     cleaned = mac_str.replace("-", "").replace(":", "").replace(".", "").strip()
-    if len(cleaned) != 12:
+    if not HEX_MAC_RE.fullmatch(cleaned):
         raise ValueError(f"유효하지 않은 MAC 주소입니다: {mac_str}")
     mac_bytes = bytes.fromhex(cleaned)
     packet = b"\xff" * 6 + mac_bytes * 16
@@ -224,11 +244,15 @@ def send_magic_packet(mac_str: str, broadcast_ip: str) -> None:
         if ip and ip not in targets:
             targets.append(ip)
 
+    total_repeats = max(1, min(repeats, 5))
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        for target in targets:
-            for port in (9, 7):
-                sock.sendto(packet, (target, port))
+        for attempt in range(total_repeats):
+            for target in targets:
+                for port in (9, 7):
+                    sock.sendto(packet, (target, port))
+            if attempt < total_repeats - 1 and interval > 0:
+                time.sleep(interval)
 
 
 def call_pc_web(cfg: dict, method: str, path: str, timeout: float = 2.5) -> tuple[int, dict]:
@@ -254,10 +278,10 @@ def call_pc_web(cfg: dict, method: str, path: str, timeout: float = 2.5) -> tupl
         return 503, {"success": False, "message": f"PC에 연결할 수 없습니다(전원이 꺼져 있거나 부팅 중): {e}"}
 
 
-SERVICE_WORKER_JS = """const CACHE_NAME = 'pc-relay-pwa-v2';
+SERVICE_WORKER_JS = """const CACHE_NAME = 'pc-relay-pwa-v3';
 const SHELL_ASSETS = ['/', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png'];
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE_NAME).then((c) => c.addAll(SHELL_ASSETS)));
+  e.waitUntil(caches.open(CACHE_NAME).then((c) => Promise.allSettled(SHELL_ASSETS.map((u) => c.add(u)))));
   self.skipWaiting();
 });
 self.addEventListener('activate', (e) => {
@@ -279,7 +303,7 @@ ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192"><rec
 
 
 def build_html(cfg: dict) -> str:
-    pc_name = cfg["pc_name"]
+    pc_name = html.escape(str(cfg.get("pc_name") or "My-PC"), quote=True)
     return f"""<!DOCTYPE html>
 <html lang="ko">
 <head>
@@ -436,11 +460,26 @@ def build_html(cfg: dict) -> str:
       document.getElementById('installCard').style.display = 'none';
     }}
     (function init() {{
+      let changed = false;
+      const hashRaw = location.hash.startsWith('#') ? location.hash.slice(1) : '';
+      const hp = new URLSearchParams(hashRaw);
+      const hashToken = hp.get('token');
+      if (hashToken && hashToken.trim()) {{
+        localStorage.setItem(TOKEN_KEY, hashToken.trim());
+        hp.delete('token');
+        changed = true;
+      }}
       const p = new URLSearchParams(location.search);
-      if (p.get('token')) {{
-        localStorage.setItem(TOKEN_KEY, p.get('token').trim());
+      const qToken = p.get('token');
+      if (qToken && qToken.trim()) {{
+        if (!hashToken) localStorage.setItem(TOKEN_KEY, qToken.trim());
         p.delete('token');
-        history.replaceState({{}}, '', location.pathname + (p.toString() ? '?' + p.toString() : ''));
+        changed = true;
+      }}
+      if (changed) {{
+        const qs = p.toString();
+        const hs = hp.toString();
+        history.replaceState({{}}, '', location.pathname + (qs ? '?' + qs : '') + (hs ? '#' + hs : ''));
       }}
       document.getElementById('oneClickToggle').checked = localStorage.getItem(ONECLICK_KEY) === '1';
       document.getElementById('uOn').textContent = location.origin + '/api/pc/on';
@@ -453,6 +492,15 @@ def build_html(cfg: dict) -> str:
         crd.removeAttribute('target');
       }}
     }})();
+    async function fetchWithTimeout(url, options, timeoutMs = 8000) {{
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {{
+        return await fetch(url, {{ ...options, signal: controller.signal }});
+      }} finally {{
+        clearTimeout(timer);
+      }}
+    }}
     function getToken() {{ return localStorage.getItem(TOKEN_KEY) || ''; }}
     function toggleTokenPanel(force) {{
       const c = document.getElementById('tokenCard');
@@ -480,9 +528,9 @@ def build_html(cfg: dict) -> str:
       const token = getToken();
       if (!token) {{ toggleTokenPanel(true); b.textContent = '토큰 필요'; b.className = 'badge off'; return; }}
       try {{
-        const r = await fetch('/api/pc/status', {{ headers: {{ 'X-Auth-Token': token }} }});
+        const r = await fetchWithTimeout('/api/pc/status', {{ headers: {{ 'X-Auth-Token': token }} }}, 8000);
         if (r.status === 401 || r.status === 429) {{ toggleTokenPanel(true); b.textContent = '인증 실패'; b.className = 'badge off'; return; }}
-        const d = await r.json();
+        const d = await r.json().catch(() => ({{ success: false, message: 'HTTP ' + r.status + ' 오류' }}));
         if (!r.ok || d.success === false) {{
           b.textContent = d.authError ? '⚠️ PC 인증 오류' : '⚠️ 백엔드 오류'; b.className = 'badge off';
           m.textContent = d.message || 'PC 백엔드 상태 조회에 실패했습니다.';
@@ -508,11 +556,17 @@ def build_html(cfg: dict) -> str:
       if (label && !document.getElementById('oneClickToggle').checked) {{
         if (!confirm('정말 ' + label + '할까요?')) return;
       }}
-      const r = await fetch('/api/pc/' + action, {{ method: 'POST', headers: {{ 'X-Auth-Token': token }} }});
-      const d = await r.json().catch(() => ({{ message: '응답 오류' }}));
-      showToast(d.message || '요청 완료', r.ok && d.success !== false);
-      if (action === 'on') setTimeout(refreshStatus, 5000);
-      if (action === 'antigravity/start') setTimeout(refreshStatus, 2000);
+      try {{
+        const timeoutMs = action === 'antigravity/start' ? 15000 : 8000;
+        const r = await fetchWithTimeout('/api/pc/' + action, {{ method: 'POST', headers: {{ 'X-Auth-Token': token }} }}, timeoutMs);
+        const d = await r.json().catch(() => ({{ message: '응답 오류 (HTTP ' + r.status + ')' }}));
+        if (r.status === 401) toggleTokenPanel(true);
+        showToast(d.message || '요청 완료', r.ok && d.success !== false);
+        if (action === 'on') setTimeout(refreshStatus, 5000);
+        if (action === 'antigravity/start') setTimeout(refreshStatus, 2000);
+      }} catch (e) {{
+        showToast(e.name === 'AbortError' ? '요청 시간이 초과되었습니다.' : ('요청 오류: ' + e.message), false);
+      }}
     }}
     refreshStatus();
   </script>
@@ -521,14 +575,34 @@ def build_html(cfg: dict) -> str:
 
 
 class AuthLimiter:
-    def __init__(self, token: str):
+    def __init__(self, token: str, max_entries: int = 5000):
         self.token = token
+        self.max_entries = max_entries
         self.lock = threading.Lock()
         self.failures: dict[str, tuple[int, float, float]] = {}
+        self._last_cleanup = time.time()
+
+    def _cleanup_locked(self, now: float) -> None:
+        if len(self.failures) < 100 and (now - self._last_cleanup) < 300:
+            return
+        self._last_cleanup = now
+        expired = [
+            ip for ip, (_cnt, win_start, blocked_until) in self.failures.items()
+            if (now - win_start) > 60 and blocked_until <= now
+        ]
+        for ip in expired:
+            self.failures.pop(ip, None)
+
+        if len(self.failures) > self.max_entries:
+            overflow = len(self.failures) - self.max_entries
+            victims = sorted(self.failures.items(), key=lambda kv: (kv[1][2], kv[1][1]))[:overflow]
+            for ip, _ in victims:
+                self.failures.pop(ip, None)
 
     def check(self, ip: str, provided: str | None) -> tuple[bool, int, str]:
         now = time.time()
         with self.lock:
+            self._cleanup_locked(now)
             count, win_start, blocked_until = self.failures.get(ip, (0, now, 0.0))
             if blocked_until > now:
                 return False, 429, "인증 실패 횟수가 많아 잠시 차단되었습니다."
@@ -551,6 +625,11 @@ class AuthLimiter:
         return False, 401, "유효한 인증 토큰이 필요합니다."
 
 
+def _parse_valid_ip(raw: str) -> str | None:
+    try:
+        return str(ipaddress.ip_address(raw.strip()))
+    except ValueError:
+        return None
 def resolve_client_ip(peer_ip: str, headers) -> str:
     try:
         ip_obj = ipaddress.ip_address(peer_ip)
@@ -560,16 +639,43 @@ def resolve_client_ip(peer_ip: str, headers) -> str:
 
     if is_loopback and headers is not None:
         cf_ip = (headers.get("CF-Connecting-IP") or "").strip()
-        if cf_ip and len(cf_ip) <= 64:
-            return cf_ip
+        if cf_ip:
+            valid_cf = _parse_valid_ip(cf_ip)
+            if valid_cf:
+                return valid_cf
         xff = (headers.get("X-Forwarded-For") or "").strip()
         if xff:
-            first = xff.split(",")[0].strip()
-            if first and len(first) <= 64:
-                return first
+            # 프록시가 기존 헤더 끝에 실제 IP를 추가하므로 오른쪽에서부터 유효 IP를 채택합니다.
+            for part in reversed(xff.split(",")):
+                valid_xff = _parse_valid_ip(part)
+                if valid_xff:
+                    return valid_xff
     return peer_ip
 
 
+def resolve_allowed_origin(origin: str, host: str, configured_origins: list[str] | None = None) -> str:
+    raw = (origin or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    if configured_origins:
+        for item in configured_origins:
+            cand = str(item or "").strip().rstrip("/")
+            if cand == "*":
+                return "*"
+            if cand.lower() == raw.lower():
+                return raw
+        return ""
+    if raw.lower() == DEFAULT_ALLOWED_ORIGIN.lower():
+        return raw
+    try:
+        parsed = urllib.parse.urlparse(raw)
+        if parsed.hostname in ("localhost", "127.0.0.1", "::1"):
+            return raw
+        if host and parsed.netloc.lower() == host.strip().lower():
+            return raw
+    except Exception:
+        pass
+    return ""
 def send_tunnel_url_notification(webhook_url: str, pc_name: str, public_url: str, pwa_link: str) -> None:
     url = (webhook_url or "").strip()
     if not url:
@@ -645,8 +751,6 @@ def publish_sync_url(
     except Exception as e:
         print(f"[주소 자동 동기화 대기] {e}")
         return False
-
-
 class CloudflareTunnelManager:
     def __init__(self, cfg: dict, relay_port: int):
         self.cfg = cfg
@@ -719,7 +823,6 @@ class CloudflareTunnelManager:
                 retry_soon = False
             else:
                 retry_soon = True
-
     def _run_loop(self, binary: str) -> None:
         while not self._stop.is_set():
             if self.mode == "token":
@@ -806,12 +909,11 @@ class CloudflareTunnelManager:
         print(f"  • 서버 주소       : {url}")
         print(f"  • PWA 자동 설정   : {pwa_link}")
         print("    (재부팅으로 주소가 바뀌어도 스마트폰 PWA가 새 주소를 자동 동기화합니다!)")
-        print(f"  • 중계기 직접 접속: {url}/?token={self.cfg['relay_token']}")
+        print(f"  • 중계기 직접 접속: {url}/ (토큰은 화면에서 1회 입력 또는 #token=... 사용)")
         print("=" * 64)
         print("")
 
         self._sync_event.set()
-
         webhook = (self.cfg.get("notify_webhook_url") or "").strip()
         if webhook:
             threading.Thread(
@@ -880,17 +982,28 @@ def make_handler(cfg: dict, limiter: AuthLimiter, tunnel_manager: CloudflareTunn
             auth = self.headers.get("Authorization", "")
             if auth.lower().startswith("bearer "):
                 return auth[7:].strip()
-            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            if "token" in qs and qs["token"]:
-                return qs["token"][0].strip()
+            if cfg.get("allow_query_token", False):
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                if "token" in qs and qs["token"]:
+                    return qs["token"][0].strip()
             return None
 
+        def _resolve_cors(self) -> tuple[str, bool]:
+            origin = self.headers.get("Origin", "")
+            host = self.headers.get("Host", "")
+            allowed = resolve_allowed_origin(origin, host, cfg.get("allowed_origins"))
+            return allowed, (not origin or bool(allowed))
+
         def _send_cors_headers(self) -> None:
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Auth-Token, Authorization")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Private-Network", "true")
-            self.send_header("Access-Control-Max-Age", "86400")
+            allowed, _ = self._resolve_cors()
+            if allowed:
+                self.send_header("Access-Control-Allow-Origin", allowed)
+                if allowed != "*":
+                    self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Auth-Token, Authorization")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+                self.send_header("Access-Control-Max-Age", "86400")
 
         def _drain_body(self) -> None:
             raw_len = self.headers.get("Content-Length")
@@ -912,7 +1025,8 @@ def make_handler(cfg: dict, limiter: AuthLimiter, tunnel_manager: CloudflareTunn
             self.wfile.write(data)
 
         def do_OPTIONS(self) -> None:
-            self.send_response(204)
+            _, is_allowed = self._resolve_cors()
+            self.send_response(204 if is_allowed else 403)
             self._send_cors_headers()
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -982,17 +1096,21 @@ def make_handler(cfg: dict, limiter: AuthLimiter, tunnel_manager: CloudflareTunn
                 return
 
             action = route[len("/api/pc/"):].strip("/").lower()
+            client_ip = self._client_ip()
             if action == "on":
                 try:
                     send_magic_packet(cfg["pc_mac"], cfg["broadcast_ip"])
+                    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [WoL 전송] IP={client_ip}, MAC={cfg['pc_mac']}")
                     self._send_json(200, {"success": True, "message": f"매직 패킷을 전송했습니다 ({cfg['pc_mac']}). 잠시 후 PC가 켜집니다."})
                 except Exception as e:
                     self._send_json(500, {"success": False, "message": f"WoL 전송 실패: {e}"})
             elif action == "antigravity/start":
+                print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [앱 실행 요청] IP={client_ip}, App=Antigravity")
                 code, data = call_pc_web(cfg, "POST", "/api/app/antigravity/start", timeout=15.0)
                 self._send_json(code, data)
             elif action in ("off", "shutdown", "sleep", "reboot", "cancel"):
                 target_action = "shutdown" if action == "off" else action
+                print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [전원 요청] IP={client_ip}, Action={target_action}")
                 code, data = call_pc_web(cfg, "POST", f"/api/power/{target_action}", timeout=3.0)
                 self._send_json(code, data)
             else:
@@ -1010,7 +1128,11 @@ def duckdns_loop(cfg: dict) -> None:
         try:
             url = f"https://www.duckdns.org/update?domains={urllib.parse.quote(domain)}&token={urllib.parse.quote(token)}&ip="
             with urllib.request.urlopen(url, timeout=10) as resp:
-                print(f"[DuckDNS] {domain}.duckdns.org -> {resp.read().decode('utf-8', errors='replace').strip()}")
+                body = resp.read().decode("utf-8", errors="replace").strip()
+                if body.upper() == "OK":
+                    print(f"[DuckDNS] 갱신 완료: {domain}.duckdns.org -> OK")
+                else:
+                    print(f"[DuckDNS 경고] 갱신 실패 응답: {domain}.duckdns.org -> {body}")
         except Exception as e:
             print(f"[DuckDNS 오류] {e}")
         time.sleep(300)
@@ -1027,8 +1149,6 @@ def parse_args() -> argparse.Namespace:
 
 class ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
-
-
 def main() -> None:
     args = parse_args()
     cfg = ensure_config(force_setup=(args.setup or args.setup_only))
@@ -1053,7 +1173,7 @@ def main() -> None:
     port = int(cfg.get("relay_port", 18090))
     tunnel = CloudflareTunnelManager(cfg, port)
     server = ReusableThreadingHTTPServer(("0.0.0.0", port), make_handler(cfg, AuthLimiter(cfg["relay_token"]), tunnel))
-    print(f"통합 원격 전원 중계기 실행 중: http://0.0.0.0:{port}/?token={cfg['relay_token']}")
+    print(f"통합 원격 전원 중계기 실행 중: http://0.0.0.0:{port}/ (토큰은 relay-config.json 참조)")
     tunnel.start()
     try:
         server.serve_forever()

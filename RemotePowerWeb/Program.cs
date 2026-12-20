@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text;
 using PowerCore;
 
@@ -8,8 +9,10 @@ namespace RemotePowerWeb;
 /// </summary>
 public static class Program
 {
+    private const string DefaultAllowedGitHubOrigin = "https://wjsrlfdnd-gif.github.io";
     private static readonly object LogLock = new();
     private static string _logPath = string.Empty;
+    private static int _sleepPending;
 
     public static async Task<int> Main(string[] args)
     {
@@ -50,29 +53,47 @@ public static class Program
         var builder = WebApplication.CreateBuilder(args);
         builder.WebHost.ConfigureKestrel(options =>
         {
-            options.ListenAnyIP(config.ListenPort);
+            if (!string.IsNullOrWhiteSpace(config.ListenAddress) && IPAddress.TryParse(config.ListenAddress.Trim(), out var bindIp))
+            {
+                options.Listen(bindIp, config.ListenPort);
+            }
+            else
+            {
+                options.ListenAnyIP(config.ListenPort);
+            }
         });
         builder.Logging.ClearProviders();
 
-        var guard = new TokenAuthGuard(config.ApiToken);
+        var guard = new TokenAuthGuard(config.ApiToken, config.AllowQueryToken);
         builder.Services.AddSingleton(config);
         builder.Services.AddSingleton(guard);
         builder.Services.AddHostedService(_ => new DuckDnsUpdater(config, WriteLog));
 
         var app = builder.Build();
 
-        // GitHub Pages 등 외부 HTTPS PWA에서 사설망/Tailscale 백엔드 API를 호출할 수 있도록 CORS, PNA 및 OPTIONS 프리플라이트 허용
+        // 허용된 오리진(기본: GitHub Pages PWA 및 동일 호스트/로컬)에서만 CORS/PNA 및 OPTIONS 프리플라이트를 허용합니다.
         app.Use(async (context, next) =>
         {
-            context.Response.Headers["Access-Control-Allow-Origin"] = "*";
-            context.Response.Headers["Access-Control-Allow-Headers"] = "Content-Type, X-Auth-Token, Authorization";
-            context.Response.Headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
-            context.Response.Headers["Access-Control-Allow-Private-Network"] = "true";
-            context.Response.Headers["Access-Control-Max-Age"] = "86400";
+            var origin = context.Request.Headers.Origin.ToString().Trim();
+            var allowedOrigin = ResolveAllowedOrigin(origin, context.Request, config.AllowedOrigins);
+            if (!string.IsNullOrEmpty(allowedOrigin))
+            {
+                context.Response.Headers["Access-Control-Allow-Origin"] = allowedOrigin;
+                if (allowedOrigin != "*")
+                {
+                    context.Response.Headers.Append("Vary", "Origin");
+                }
+                context.Response.Headers["Access-Control-Allow-Headers"] = "Content-Type, X-Auth-Token, Authorization";
+                context.Response.Headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
+                context.Response.Headers["Access-Control-Allow-Private-Network"] = "true";
+                context.Response.Headers["Access-Control-Max-Age"] = "86400";
+            }
 
             if (HttpMethods.IsOptions(context.Request.Method))
             {
-                context.Response.StatusCode = StatusCodes.Status204NoContent;
+                context.Response.StatusCode = string.IsNullOrEmpty(origin) || !string.IsNullOrEmpty(allowedOrigin)
+                    ? StatusCodes.Status204NoContent
+                    : StatusCodes.Status403Forbidden;
                 return;
             }
 
@@ -143,17 +164,6 @@ public static class Program
             });
         });
 
-        app.MapGet("/api/relay-script", () =>
-        {
-            var relayPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "relay", "wol_relay.py"));
-            if (!File.Exists(relayPath))
-            {
-                return Results.NotFound(new { success = false, message = "wol_relay.py 파일을 찾을 수 없습니다." });
-            }
-
-            return Results.Text(File.ReadAllText(relayPath, Encoding.UTF8), "text/x-python; charset=utf-8");
-        });
-
         app.MapPost("/api/app/antigravity/start", async (HttpContext ctx) =>
         {
             var clientIp = TokenAuthGuard.ResolveClientIp(ctx);
@@ -197,14 +207,27 @@ public static class Program
                     return Results.Ok(new { success = cancelRes.Success, message = cancelRes.Message });
 
                 case "sleep":
+                    if (Interlocked.CompareExchange(ref _sleepPending, 1, 0) != 0)
+                    {
+                        return Results.Json(
+                            new { success = false, message = "이미 절전 모드 전환이 진행 중입니다." },
+                            statusCode: StatusCodes.Status409Conflict);
+                    }
                     // HTTP 응답이 폰에 먼저 도착한 뒤 절전 모드(S3) 진입
                     _ = Task.Run(async () =>
                     {
-                        await Task.Delay(1500);
-                        var res = PowerController.EnterSleep();
-                        if (!res.Success)
+                        try
                         {
-                            WriteLog($"[절전 실패] {res.Message}");
+                            await Task.Delay(1500);
+                            var res = PowerController.EnterSleep();
+                            if (!res.Success)
+                            {
+                                WriteLog($"[절전 실패] {res.Message}");
+                            }
+                        }
+                        finally
+                        {
+                            Interlocked.Exchange(ref _sleepPending, 0);
                         }
                     });
                     return Results.Ok(new { success = true, message = "약 1.5초 후 PC가 절전 모드(S3)로 전환됩니다." });
@@ -214,9 +237,56 @@ public static class Program
             }
         });
 
-        WriteLog($"RemotePowerWeb 시작: http://0.0.0.0:{config.ListenPort} (PC={config.PcDisplayName})");
+        var bindDisplay = string.IsNullOrWhiteSpace(config.ListenAddress) ? "0.0.0.0" : config.ListenAddress.Trim();
+        WriteLog($"RemotePowerWeb 시작: http://{bindDisplay}:{config.ListenPort} (PC={config.PcDisplayName}, QueryToken={config.AllowQueryToken})");
         await app.RunAsync();
         return 0;
+    }
+
+    public static string ResolveAllowedOrigin(string origin, HttpRequest request, IReadOnlyList<string>? configuredOrigins)
+    {
+        if (string.IsNullOrWhiteSpace(origin))
+        {
+            return string.Empty;
+        }
+
+        var normalizedOrigin = origin.Trim().TrimEnd('/');
+        if (configuredOrigins is { Count: > 0 })
+        {
+            foreach (var entry in configuredOrigins)
+            {
+                var candidate = (entry ?? string.Empty).Trim().TrimEnd('/');
+                if (candidate == "*")
+                {
+                    return "*";
+                }
+                if (string.Equals(candidate, normalizedOrigin, StringComparison.OrdinalIgnoreCase))
+                {
+                    return normalizedOrigin;
+                }
+            }
+            return string.Empty;
+        }
+
+        if (string.Equals(normalizedOrigin, DefaultAllowedGitHubOrigin, StringComparison.OrdinalIgnoreCase))
+        {
+            return normalizedOrigin;
+        }
+
+        if (Uri.TryCreate(normalizedOrigin, UriKind.Absolute, out var uri))
+        {
+            if (uri.IsLoopback)
+            {
+                return normalizedOrigin;
+            }
+
+            if (request.Host.HasValue && string.Equals(uri.Authority, request.Host.Value, StringComparison.OrdinalIgnoreCase))
+            {
+                return normalizedOrigin;
+            }
+        }
+
+        return string.Empty;
     }
 
     private static void WriteLog(string message)

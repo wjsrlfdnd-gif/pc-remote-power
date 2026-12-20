@@ -23,6 +23,8 @@ relay-config.json
 # 런타임 로그 및 임시·OS 파일
 logs/
 tools/
+__pycache__/
+*.pyc
 *.log
 *.log.old
 relay/wol_relay.txt

@@ -112,7 +112,7 @@ if (-not $isAdmin) {
                 if ((Test-Path $webConfigPath)) {
                     $wcfg2 = Get-Content -Path $webConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
                     if ($wcfg2.ApiToken) {
-                        $clipLink = "$clipLink&token=$([Uri]::EscapeDataString($wcfg2.ApiToken.ToString()))"
+                        $clipLink = "$clipLink#token=$([Uri]::EscapeDataString($wcfg2.ApiToken.ToString()))"
                     }
                 }
                 try { Set-Clipboard -Value $clipLink -ErrorAction SilentlyContinue } catch {}
@@ -216,6 +216,7 @@ try {
         TunnelToken = $TunnelToken
         PublicUrl = $PublicUrl
         NotifyWebhookUrl = $WebhookUrl
+        PwaBaseUrl = $pwaBaseUrl
         CloudflaredPath = $cfExe
     }
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -279,7 +280,7 @@ try {
             $liveUrl = $foundLines[0].Trim()
             $pwaLink = if ($foundLines.Count -ge 2) { $foundLines[1].Trim() } else { "${pwaBaseUrl}?server=$([Uri]::EscapeDataString($liveUrl))&mode=direct" }
             $fullOneClickLink = if (-not [string]::IsNullOrWhiteSpace($apiToken)) {
-                "$pwaLink&token=$([Uri]::EscapeDataString($apiToken))"
+                "$pwaLink#token=$([Uri]::EscapeDataString($apiToken))"
             } else {
                 $pwaLink
             }
@@ -287,8 +288,8 @@ try {
             Write-Host ""
             Write-Host "==================== VPN 없이 외부 접속 준비 완료 ====================" -ForegroundColor Yellow
             Write-Host "  HTTPS 서버 주소    : $liveUrl" -ForegroundColor Cyan
-            Write-Host "  폰 원클릭 자동설정 : $fullOneClickLink" -ForegroundColor Green
-            Write-Host "  (위 원클릭 링크가 클립보드에 자동 복사되었습니다! 카톡 나에게 보내기로 폰에서 여세요)" -ForegroundColor White
+            Write-Host "  PWA 설정 링크(로그): $pwaLink" -ForegroundColor Green
+            Write-Host "  (보안상 ApiToken이 포함된 #token=... 원클릭 링크는 로그에 남기지 않고 클립보드에만 복사했습니다!)" -ForegroundColor White
             Write-Host "======================================================================" -ForegroundColor Yellow
         }
         else {
@@ -303,13 +304,13 @@ try {
         if (-not [string]::IsNullOrWhiteSpace($PublicUrl)) {
             $pwaLink = "${pwaBaseUrl}?server=$([Uri]::EscapeDataString($PublicUrl))&mode=direct&name=$([Uri]::EscapeDataString($pcName))"
             $fullOneClickLink = if (-not [string]::IsNullOrWhiteSpace($apiToken)) {
-                "$pwaLink&token=$([Uri]::EscapeDataString($apiToken))"
+                "$pwaLink#token=$([Uri]::EscapeDataString($apiToken))"
             } else {
                 $pwaLink
             }
             try { Set-Clipboard -Value $fullOneClickLink -ErrorAction SilentlyContinue } catch {}
-            Write-Host "  폰 원클릭 자동설정 : $fullOneClickLink" -ForegroundColor Green
-            Write-Host "  (클립보드에 자동 복사됨)" -ForegroundColor White
+            Write-Host "  PWA 설정 링크(로그): $pwaLink" -ForegroundColor Green
+            Write-Host "  (보안상 ApiToken이 포함된 #token=... 원클릭 링크는 로그에 남기지 않고 클립보드에만 복사했습니다!)" -ForegroundColor White
         }
         Write-Host "================================================================" -ForegroundColor Yellow
     }

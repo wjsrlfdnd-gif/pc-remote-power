@@ -2,7 +2,7 @@
 <html lang="ko">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#020617" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -718,7 +718,8 @@
 
     <!-- Feedback Banner -->
     <section class="card result-banner" aria-live="polite">
-      <span id="resultMessage">ℹ️ 오른쪽 위 <strong>⚙️ 서버 설정</strong>에서 중계기/PC 주소를 입력하거나 <strong>📲 앱 설치</strong>로 홈 화면에 추가할 수 있습니다.</span>
+      <span id="resultMessage" style="flex:1; min-width:0;">ℹ️ 오른쪽 위 <strong>⚙️ 서버 설정</strong>에서 중계기/PC 주소를 입력하거나 <strong>📲 앱 설치</strong>로 홈 화면에 추가할 수 있습니다.</span>
+      <button id="btnInlineCancel" type="button" class="chip-btn hidden" style="border-color:rgba(251,113,133,0.55); color:#fecdd3;">취소</button>
     </section>
 
     <!-- Footer -->
@@ -894,9 +895,17 @@
       }
 
       function loadState() {
-        const params = new URLSearchParams(window.location.search);
         let imported = false;
+        const hashRaw = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : '';
+        const hashParams = new URLSearchParams(hashRaw);
+        const hToken = hashParams.get('token');
+        if (hToken !== null && hToken.trim()) {
+          localStorage.setItem(STORAGE_KEYS.token, hToken.trim());
+          hashParams.delete('token');
+          imported = true;
+        }
 
+        const params = new URLSearchParams(window.location.search);
         const qServer = sanitizeUrl(params.get('server'));
         if (qServer) {
           localStorage.setItem(STORAGE_KEYS.serverUrl, qServer);
@@ -909,7 +918,9 @@
         }
         const qToken = params.get('token');
         if (qToken !== null && qToken.trim()) {
-          localStorage.setItem(STORAGE_KEYS.token, qToken.trim());
+          if (!hToken) {
+            localStorage.setItem(STORAGE_KEYS.token, qToken.trim());
+          }
           imported = true;
         }
         const qName = params.get('name');
@@ -924,7 +935,8 @@
         }
 
         if (imported && window.history && window.history.replaceState) {
-          window.history.replaceState({}, '', window.location.pathname);
+          const remainingHash = hashParams.toString();
+          window.history.replaceState({}, '', window.location.pathname + (remainingHash ? `#${remainingHash}` : ''));
         }
 
         state.serverUrl = sanitizeUrl(localStorage.getItem(STORAGE_KEYS.serverUrl) || '');
@@ -990,7 +1002,74 @@
         btn.setAttribute('aria-expanded', String(open));
       }
 
-      let postActionRefreshTimer = null;
+      let postActionPollTimer = null;
+      let countdownTimer = null;
+
+      function clearMetrics() {
+        el('metricUptime').textContent = '-';
+        el('metricAgStatus').textContent = '-';
+        el('metricSession').textContent = '-';
+      }
+
+      function stopPolling() {
+        if (postActionPollTimer) {
+          clearTimeout(postActionPollTimer);
+          postActionPollTimer = null;
+        }
+      }
+
+      function stopCountdown() {
+        if (countdownTimer) {
+          clearInterval(countdownTimer);
+          countdownTimer = null;
+        }
+        el('btnInlineCancel').classList.add('hidden');
+      }
+
+      function startActionCountdown(label, seconds = 5) {
+        stopCountdown();
+        let remaining = seconds;
+        const cancelBtn = el('btnInlineCancel');
+        cancelBtn.classList.remove('hidden');
+        setResultMessage(`⏳ [${label}] 실행 예약됨 — ${remaining}초 내 [취소] 가능`);
+        countdownTimer = setInterval(() => {
+          remaining -= 1;
+          if (remaining <= 0) {
+            stopCountdown();
+            return;
+          }
+          setResultMessage(`⏳ [${label}] 실행 예약됨 — ${remaining}초 내 [취소] 가능`);
+        }, 1000);
+      }
+
+      function startPolling(actionKey) {
+        stopPolling();
+        const plan = {
+          on: { initialDelayMs: 4000, intervalMs: 4000, maxAttempts: 22, until: (res) => res.online === true },
+          antigravity: { initialDelayMs: 2500, intervalMs: 3000, maxAttempts: 8, until: (res) => res.antigravityRunning === true },
+          off: { initialDelayMs: 6000, intervalMs: 4000, maxAttempts: 6, until: (res) => res.online === false },
+          sleep: { initialDelayMs: 3000, intervalMs: 3500, maxAttempts: 6, until: (res) => res.online === false },
+          reboot: { initialDelayMs: 8000, intervalMs: 4500, maxAttempts: 20, until: (res) => res.online === true },
+          cancel: { initialDelayMs: 1000, intervalMs: 0, maxAttempts: 1, until: () => true }
+        }[actionKey];
+        if (!plan) return;
+
+        let attempts = 0;
+        const tick = async () => {
+          attempts += 1;
+          const result = await refreshStatus({ silent: true });
+          if (result && plan.until(result)) {
+            stopPolling();
+            return;
+          }
+          if (attempts >= plan.maxAttempts || !plan.intervalMs) {
+            stopPolling();
+            return;
+          }
+          postActionPollTimer = setTimeout(tick, plan.intervalMs);
+        };
+        postActionPollTimer = setTimeout(tick, plan.initialDelayMs);
+      }
 
       async function apiFetch(endpoint, allowSyncRetry = true, actionKey = '') {
         if (!state.serverUrl && (state.token || state.syncTopic)) {
@@ -1031,7 +1110,20 @@
                 return await apiFetch(activeEndpoint, false, actionKey);
               }
             }
-            throw new Error(data.message || data.error || `HTTP ${response.status} 오류`);
+            let message = data.message || data.error;
+            if (!message) {
+              if (response.status === 502 || response.status === 530) {
+                message = `터널 또는 PC가 오프라인 상태일 수 있습니다. (HTTP ${response.status})`;
+              } else if (response.status === 429) {
+                message = '인증 실패 횟수가 많아 잠시 차단되었습니다. 5분 뒤 다시 시도하세요.';
+              } else {
+                message = `HTTP ${response.status} 오류`;
+              }
+            }
+            const err = new Error(message);
+            err.status = response.status;
+            err.data = data;
+            throw err;
           }
           return data;
         } catch (err) {
@@ -1043,10 +1135,10 @@
             }
           }
           if (err.name === 'AbortError') {
-            throw new Error(`요청 시간 초과(${Math.round(timeoutMs / 1000)}초) — 중계기(Termux)가 실행 중인지 또는 서버 주소를 확인하세요.`);
+            throw new Error(`요청 시간 초과(${Math.round(timeoutMs / 1000)}초) — 중계기/PC 실행 여부 또는 서버 주소를 확인하세요.`);
           }
           if (err.message === 'Failed to fetch') {
-            throw new Error('연결 실패 — 중계기(Termux) 실행 여부 또는 서버 주소를 확인하세요.');
+            throw new Error('연결 실패 — 중계기/PC 실행 여부, HTTPS/혼합 콘텐츠, CORS/PNA 설정을 확인하세요.');
           }
           throw err;
         } finally {
@@ -1058,11 +1150,9 @@
         const silent = Boolean(options && options.silent === true);
         if (!state.serverUrl && !state.token && !state.syncTopic) {
           setStatusBadge('idle', '설정 대기 중');
-          el('metricUptime').textContent = '-';
-          el('metricAgStatus').textContent = '-';
-          el('metricSession').textContent = '-';
+          clearMetrics();
           el('lastCheckedLabel').textContent = '최근 확인: -';
-          return;
+          return null;
         }
 
         if (!silent) {
@@ -1078,6 +1168,13 @@
             el('pcTitleLabel').textContent = `${pc.displayName || pc.machineName} · ${state.mode === 'relay' ? '중계기' : '직접'}`;
           }
 
+          if (state.mode === 'relay' && data.relay && data.relay.tunnelMode && data.relay.tunnelMode !== 'none') {
+            const tunnelLabel = data.relay.tunnelRunning ? '터널 연결됨' : '터널 대기';
+            el('modeBadge').textContent = `중계기 · ${tunnelLabel}`;
+          } else {
+            el('modeBadge').textContent = state.mode === 'relay' ? '중계기(WoL)' : 'PC 직접';
+          }
+
           setStatusBadge(online ? 'online' : 'offline', online ? 'PC 온라인' : 'PC 오프라인');
           el('metricUptime').textContent = pc.uptimeText || (online ? '가동 중' : '전원 꺼짐');
           el('metricAgStatus').textContent = pc.antigravityRunning ? '실행 중' : (online ? '미실행' : '-');
@@ -1089,12 +1186,19 @@
           if (!silent) {
             setResultMessage(online ? '✅ PC 상태를 정상적으로 불러왔습니다.' : '⚠️ PC가 꺼져 있습니다. [PC 켜기(WoL)]로 부팅할 수 있습니다.');
           }
+          return { online, antigravityRunning: Boolean(pc.antigravityRunning) };
         } catch (err) {
-          setStatusBadge('error', '연결 오류');
+          clearMetrics();
+          const isAuthFail = err.status === 401 || Boolean(err.data && err.data.authError);
+          setStatusBadge('error', err.status === 401 ? '인증 실패' : (err.data && err.data.authError ? 'PC 토큰 오류' : '연결 오류'));
           el('lastCheckedLabel').textContent = `최근 시도: ${new Date().toLocaleTimeString('ko-KR')}`;
-          if (!silent) {
+          if (err.status === 401) {
+            toggleConfig(true);
+          }
+          if (!silent || isAuthFail) {
             setResultMessage(`❌ ${err.message}`, true);
           }
+          return null;
         }
       }
 
@@ -1110,18 +1214,25 @@
           setResultMessage('ℹ️ 현재 연결 모드에서는 지원하지 않는 동작입니다.', true);
           return;
         }
+        if (actionKey === 'cancel') {
+          stopCountdown();
+          stopPolling();
+        }
         setResultMessage(`⏳ [${ep.label}] 명령 전송 중...`);
         try {
           const data = await apiFetch(ep, true, actionKey);
-          setResultMessage(`✅ ${data.message || `${ep.label} 명령이 완료되었습니다.`}`);
-          if (postActionRefreshTimer) {
-            clearTimeout(postActionRefreshTimer);
+          if (actionKey === 'off' || actionKey === 'reboot') {
+            startActionCountdown(ep.label, 5);
+          } else {
+            stopCountdown();
+            setResultMessage(`✅ ${data.message || `${ep.label} 명령이 완료되었습니다.`}`);
           }
-          postActionRefreshTimer = setTimeout(() => {
-            postActionRefreshTimer = null;
-            refreshStatus({ silent: true });
-          }, ep.refreshDelayMs || 1500);
+          startPolling(actionKey);
         } catch (err) {
+          stopCountdown();
+          if (err.status === 401) {
+            toggleConfig(true);
+          }
           setResultMessage(`❌ [${ep.label}] ${err.message}`, true);
         }
       }
@@ -1159,6 +1270,8 @@
         if (choice.outcome === 'accepted') {
           setResultMessage('✅ 홈 화면에 앱 설치가 시작되었습니다.');
           el('installModal').classList.add('hidden');
+        } else {
+          el('btnInstallApp').textContent = '📲 앱 설치';
         }
         state.deferredPrompt = null;
         el('btnInstallApp').classList.remove('install-ready');
@@ -1227,7 +1340,8 @@
             await navigator.clipboard.writeText(shareUrl.toString());
             setResultMessage('🔗 보안상 토큰을 제외한 서버 연결 링크를 복사했습니다.');
           } catch {
-            setResultMessage(`🔗 공유 주소: ${shareUrl.toString()}`);
+            window.prompt('아래 연결 링크를 복사하세요:', shareUrl.toString());
+            setResultMessage('🔗 복사 창에서 서버 연결 링크를 복사할 수 있습니다.');
           }
         });
 
@@ -1264,10 +1378,40 @@
           if (actionKey) executeAction(actionKey);
         });
 
+        el('btnInlineCancel').addEventListener('click', () => executeAction('cancel'));
+
         el('btnInstallApp').addEventListener('click', triggerInstall);
         el('btnOpenInstallHelp').addEventListener('click', openInstallModal);
         el('btnTriggerNativeInstall').addEventListener('click', triggerInstall);
         el('btnCloseInstallModal').addEventListener('click', () => el('installModal').classList.add('hidden'));
+
+        // 모달 배경 클릭 및 Escape 키로 닫기 지원
+        ['confirmModal', 'installModal'].forEach((modalId) => {
+          const modal = el(modalId);
+          modal.addEventListener('click', (e) => {
+            if (e.target === modal) {
+              modal.classList.add('hidden');
+              if (modalId === 'confirmModal') state.pendingAction = null;
+            }
+          });
+        });
+
+        document.addEventListener('keydown', (e) => {
+          if (e.key !== 'Escape') return;
+          if (!el('confirmModal').classList.contains('hidden')) {
+            state.pendingAction = null;
+            el('confirmModal').classList.add('hidden');
+          }
+          if (!el('installModal').classList.contains('hidden')) {
+            el('installModal').classList.add('hidden');
+          }
+        });
+
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible' && state.serverUrl && state.token) {
+            refreshStatus({ silent: true });
+          }
+        });
 
         window.addEventListener('beforeinstallprompt', (e) => {
           e.preventDefault();
@@ -1291,8 +1435,17 @@
           return;
         }
         try {
-          await navigator.serviceWorker.register('./sw.js', { scope: './' });
+          const reg = await navigator.serviceWorker.register('./sw.js', { scope: './' });
           swLabel.textContent = 'PWA 앱 설치 · 오프라인 엔진 활성';
+          reg.addEventListener('updatefound', () => {
+            const newWorker = reg.installing;
+            if (!newWorker) return;
+            newWorker.addEventListener('statechange', () => {
+              if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
+                swLabel.textContent = '새 버전이 준비되었습니다 (새로고침 시 적용)';
+              }
+            });
+          });
         } catch {
           swLabel.textContent = 'PWA 준비 (HTTPS/localhost에서 활성화)';
         }

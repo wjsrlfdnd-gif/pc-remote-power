@@ -85,15 +85,25 @@ public static class PowerController
         TimeSpan Uptime,
         IReadOnlyList<AdapterInfo> Adapters);
 
+    private static readonly object AntigravityCacheLock = new();
+    private static string? _cachedAntigravityPath;
+    private static DateTimeOffset _antigravityCacheExpiresUtc = DateTimeOffset.MinValue;
+
     public static PowerActionResult ScheduleShutdown(int delaySeconds, string reason = "원격 제어로 PC를 종료합니다.")
     {
         var clampedDelay = Math.Clamp(delaySeconds, 0, 3600);
-        var exitCode = RunSystemCommand("shutdown.exe", $"/s /t {clampedDelay} /f /c \"{reason}\"");
+        var safeReason = SanitizeReason(reason);
+        var exitCode = RunSystemCommand("shutdown.exe", $"/s /t {clampedDelay} /f /c \"{safeReason}\"");
 
         return exitCode switch
         {
-            0 => new PowerActionResult(true, $"{clampedDelay}초 후 PC가 종료됩니다. 실수했다면 '예약 취소'를 누르세요."),
+            0 => new PowerActionResult(
+                true,
+                clampedDelay == 0
+                    ? "PC를 즉시 종료합니다."
+                    : $"{clampedDelay}초 후 PC가 종료됩니다. 실수했다면 '예약 취소'를 누르세요."),
             1190 => new PowerActionResult(false, "이미 예약된 종료 또는 재부팅 작업이 있습니다. 먼저 '예약 취소' 후 다시 시도하세요."),
+            -1 => new PowerActionResult(false, "종료 명령 실행 시간이 초과되었습니다."),
             _ => new PowerActionResult(false, $"종료 명령 실행에 실패했습니다. (종료 코드: {exitCode})")
         };
     }
@@ -101,12 +111,18 @@ public static class PowerController
     public static PowerActionResult ScheduleReboot(int delaySeconds, string reason = "원격 제어로 PC를 다시 시작합니다.")
     {
         var clampedDelay = Math.Clamp(delaySeconds, 0, 3600);
-        var exitCode = RunSystemCommand("shutdown.exe", $"/r /t {clampedDelay} /f /c \"{reason}\"");
+        var safeReason = SanitizeReason(reason);
+        var exitCode = RunSystemCommand("shutdown.exe", $"/r /t {clampedDelay} /f /c \"{safeReason}\"");
 
         return exitCode switch
         {
-            0 => new PowerActionResult(true, $"{clampedDelay}초 후 PC가 다시 시작됩니다. 실수했다면 '예약 취소'를 누르세요."),
+            0 => new PowerActionResult(
+                true,
+                clampedDelay == 0
+                    ? "PC를 즉시 다시 시작합니다."
+                    : $"{clampedDelay}초 후 PC가 다시 시작됩니다. 실수했다면 '예약 취소'를 누르세요."),
             1190 => new PowerActionResult(false, "이미 예약된 종료 또는 재부팅 작업이 있습니다. 먼저 '예약 취소' 후 다시 시도하세요."),
+            -1 => new PowerActionResult(false, "다시 시작 명령 실행 시간이 초과되었습니다."),
             _ => new PowerActionResult(false, $"다시 시작 명령 실행에 실패했습니다. (종료 코드: {exitCode})")
         };
     }
@@ -119,8 +135,23 @@ public static class PowerController
         {
             0 => new PowerActionResult(true, "예약된 종료/재부팅을 취소했습니다."),
             1116 => new PowerActionResult(false, "현재 진행 중인 종료 또는 재부팅 예약이 없습니다."),
+            -1 => new PowerActionResult(false, "예약 취소 명령 실행 시간이 초과되었습니다."),
             _ => new PowerActionResult(false, $"예약 취소 중 오류가 발생했습니다. (종료 코드: {exitCode})")
         };
+    }
+
+    public static string SanitizeReason(string? reason)
+    {
+        var cleaned = (reason ?? string.Empty)
+            .Replace('\r', ' ')
+            .Replace('\n', ' ')
+            .Replace('"', '\'')
+            .Trim();
+        if (string.IsNullOrEmpty(cleaned))
+        {
+            return "원격 제어 전원 작업";
+        }
+        return cleaned.Length > 128 ? cleaned[..128] : cleaned;
     }
 
     public static PowerActionResult EnterSleep()
@@ -143,29 +174,74 @@ public static class PowerController
 
     public static bool IsUserSessionActive()
     {
-        try
-        {
-            return Process.GetProcessesByName("explorer").Any(p => p.SessionId > 0);
-        }
-        catch
-        {
-            return false;
-        }
+        return HasProcessInInteractiveSession("explorer");
     }
 
     public static bool IsAntigravityRunning()
     {
+        return HasProcessInInteractiveSession("Antigravity");
+    }
+
+    private static bool HasProcessInInteractiveSession(string processName)
+    {
+        Process[]? processes = null;
         try
         {
-            return Process.GetProcessesByName("Antigravity").Any(p => p.SessionId > 0);
+            processes = Process.GetProcessesByName(processName);
+            foreach (var proc in processes)
+            {
+                try
+                {
+                    if (proc.SessionId > 0)
+                    {
+                        return true;
+                    }
+                }
+                catch
+                {
+                    // 조회 도중 종료된 프로세스 무시
+                }
+            }
+            return false;
         }
         catch
         {
             return false;
         }
+        finally
+        {
+            if (processes is not null)
+            {
+                foreach (var proc in processes)
+                {
+                    proc.Dispose();
+                }
+            }
+        }
     }
 
     public static string? FindAntigravityExePath()
+    {
+        lock (AntigravityCacheLock)
+        {
+            var now = DateTimeOffset.UtcNow;
+            if (!string.IsNullOrEmpty(_cachedAntigravityPath) && File.Exists(_cachedAntigravityPath))
+            {
+                return _cachedAntigravityPath;
+            }
+            if (_antigravityCacheExpiresUtc > now)
+            {
+                return _cachedAntigravityPath;
+            }
+
+            var resolved = ResolveAntigravityExePath();
+            _cachedAntigravityPath = resolved;
+            _antigravityCacheExpiresUtc = now.AddSeconds(resolved is not null ? 300 : 60);
+            return resolved;
+        }
+    }
+
+    private static string? ResolveAntigravityExePath()
     {
         var localCandidate = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -312,7 +388,32 @@ public static class PowerController
         using var process = Process.Start(psi)
             ?? throw new InvalidOperationException($"{exeName} 프로세스를 시작할 수 없습니다.");
 
-        process.WaitForExit(5000);
+        // 출력 버퍼가 가득 차 블로킹되지 않도록 비동기로 비웁니다.
+        var stdoutTask = process.StandardOutput.ReadToEndAsync();
+        var stderrTask = process.StandardError.ReadToEndAsync();
+
+        if (!process.WaitForExit(5000))
+        {
+            try
+            {
+                process.Kill(entireProcessTree: true);
+            }
+            catch
+            {
+                // 강제 종료 실패 무시
+            }
+            return -1;
+        }
+
+        try
+        {
+            Task.WaitAll([stdoutTask, stderrTask], TimeSpan.FromMilliseconds(500));
+        }
+        catch
+        {
+            // 스트림 드레인 타임아웃 무시
+        }
+
         return process.ExitCode;
     }
 

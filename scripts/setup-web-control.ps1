@@ -52,10 +52,13 @@ if (-not [string]::IsNullOrWhiteSpace($duckDomain)) {
 }
 
 $configObj = [ordered]@{
+    ListenAddress = ""
     ListenPort = $listenPort
     ApiToken = $apiToken
     PcDisplayName = $pcName
     ShutdownDelaySeconds = $delaySec
+    AllowQueryToken = $false
+    AllowedOrigins = @()
     DuckDnsDomain = $duckDomain
     DuckDnsToken = $duckToken
 }
@@ -88,13 +91,13 @@ try {
 Write-Host ""
 Write-Host "================ 접속 및 원클릭 정보 ================" -ForegroundColor Yellow
 Write-Host "  ApiToken        : $apiToken" -ForegroundColor White
-Write-Host "  집 안 Wi-Fi 주소: http://${localIp}:${listenPort}/?token=${apiToken}" -ForegroundColor Cyan
+Write-Host "  집 안 Wi-Fi 주소: http://${localIp}:${listenPort}/#token=${apiToken}" -ForegroundColor Cyan
 if (-not [string]::IsNullOrWhiteSpace($duckDomain)) {
     $cleanDomain = $duckDomain -replace '\.duckdns\.org$', ''
-    Write-Host "  외부 DuckDNS    : http://${cleanDomain}.duckdns.org:${listenPort}/?token=${apiToken}" -ForegroundColor Cyan
+    Write-Host "  외부 DuckDNS    : http://${cleanDomain}.duckdns.org:${listenPort}/#token=${apiToken}" -ForegroundColor Cyan
 }
 elseif ($publicIp) {
-    Write-Host "  외부 공인 IP    : http://${publicIp}:${listenPort}/?token=${apiToken}" -ForegroundColor Cyan
+    Write-Host "  외부 공인 IP    : http://${publicIp}:${listenPort}/#token=${apiToken}" -ForegroundColor Cyan
     Write-Host "  (※ 외부 직접 접속 시 공유기 포트포워딩 TCP $listenPort -> ${localIp}:$listenPort 필요)" -ForegroundColor DarkGray
 }
 Write-Host "=====================================================" -ForegroundColor Yellow

@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text.Json;
 
 namespace RemotePowerWeb;
@@ -7,10 +8,13 @@ namespace RemotePowerWeb;
 /// </summary>
 public sealed class WebConfig
 {
+    public string ListenAddress { get; set; } = string.Empty;
     public int ListenPort { get; set; } = 18080;
     public string ApiToken { get; set; } = string.Empty;
     public string PcDisplayName { get; set; } = Environment.MachineName;
     public int ShutdownDelaySeconds { get; set; } = 5;
+    public bool AllowQueryToken { get; set; }
+    public List<string> AllowedOrigins { get; set; } = [];
     public string DuckDnsDomain { get; set; } = string.Empty;
     public string DuckDnsToken { get; set; } = string.Empty;
 
@@ -70,6 +74,11 @@ public sealed class WebConfig
             ApiToken.Contains("CHANGE_ME", StringComparison.OrdinalIgnoreCase))
         {
             return (false, "ApiToken이 비어 있거나 너무 짧습니다. 16자 이상의 무작위 토큰을 설정하세요.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(ListenAddress) && !IPAddress.TryParse(ListenAddress.Trim(), out _))
+        {
+            return (false, $"ListenAddress가 올바른 IP 주소가 아닙니다: {ListenAddress}");
         }
 
         return (true, string.Empty);

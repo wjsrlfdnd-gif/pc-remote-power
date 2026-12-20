@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pc-remote-power-v6';
+const CACHE_NAME = 'pc-remote-power-v7';
 const APP_SHELL_ASSETS = [
   './',
   './index.html',
@@ -11,7 +11,7 @@ const APP_SHELL_ASSETS = [
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME)
-      .then((cache) => cache.addAll(APP_SHELL_ASSETS))
+      .then((cache) => Promise.allSettled(APP_SHELL_ASSETS.map((asset) => cache.add(asset))))
       .then(() => self.skipWaiting())
   );
 });

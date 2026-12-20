@@ -1,5 +1,6 @@
 using System.Net;
 using System.Reflection;
+using System.Text.Json;
 
 namespace RemotePowerWeb;
 
@@ -9,14 +10,15 @@ namespace RemotePowerWeb;
 public static class MobileUi
 {
     public const string ServiceWorkerJs = """
-const CACHE_NAME = 'pc-remote-power-v2';
+const CACHE_NAME = 'pc-remote-power-v3';
 const SHELL_ASSETS = ['/', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_ASSETS))
+    caches.open(CACHE_NAME)
+      .then((cache) => Promise.allSettled(SHELL_ASSETS.map((url) => cache.add(url))))
+      .then(() => self.skipWaiting())
   );
-  self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
@@ -70,35 +72,26 @@ self.addEventListener('fetch', (event) => {
 
     public static string BuildManifest(string pcName)
     {
-        var safeName = WebUtility.HtmlEncode(pcName);
-        return $$"""
-{
-  "id": "/",
-  "name": "{{safeName}} 원격 전원",
-  "short_name": "PC 전원",
-  "description": "스마트폰 원클릭 PC 전원 및 Antigravity 제어 앱",
-  "start_url": "/",
-  "scope": "/",
-  "display": "standalone",
-  "orientation": "portrait",
-  "background_color": "#0b1120",
-  "theme_color": "#0b1120",
-  "icons": [
-    {
-      "src": "/icon-192.png",
-      "sizes": "192x192",
-      "type": "image/png",
-      "purpose": "any"
-    },
-    {
-      "src": "/icon-512.png",
-      "sizes": "512x512",
-      "type": "image/png",
-      "purpose": "any"
-    }
-  ]
-}
-""";
+        var manifest = new
+        {
+            id = "/",
+            name = $"{pcName} 원격 전원",
+            short_name = "PC 전원",
+            description = "스마트폰 원클릭 PC 전원 및 Antigravity 제어 앱",
+            start_url = "/",
+            scope = "/",
+            display = "standalone",
+            orientation = "portrait",
+            background_color = "#0b1120",
+            theme_color = "#0b1120",
+            icons = new[]
+            {
+                new { src = "/icon-192.png", sizes = "192x192", type = "image/png", purpose = "any" },
+                new { src = "/icon-512.png", sizes = "512x512", type = "image/png", purpose = "any" }
+            }
+        };
+
+        return JsonSerializer.Serialize(manifest, new JsonSerializerOptions { WriteIndented = true });
     }
 
     public static string BuildHtml(string pcName, int delaySeconds)
@@ -309,14 +302,33 @@ self.addEventListener('fetch', (event) => {
     }
 
     function initFromQuery() {
+      let changed = false;
+      const hashRaw = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : '';
+      const hashParams = new URLSearchParams(hashRaw);
+      const hashToken = hashParams.get('token');
+      if (hashToken && hashToken.trim()) {
+        localStorage.setItem(TOKEN_KEY, hashToken.trim());
+        hashParams.delete('token');
+        changed = true;
+      }
+
       const params = new URLSearchParams(window.location.search);
       const urlToken = params.get('token');
-      if (urlToken) {
-        localStorage.setItem(TOKEN_KEY, urlToken.trim());
+      if (urlToken && urlToken.trim()) {
+        if (!hashToken) {
+          localStorage.setItem(TOKEN_KEY, urlToken.trim());
+        }
         params.delete('token');
-        const cleanUrl = window.location.pathname + (params.toString() ? '?' + params.toString() : '');
+        changed = true;
+      }
+
+      if (changed) {
+        const cleanQuery = params.toString();
+        const cleanHash = hashParams.toString();
+        const cleanUrl = window.location.pathname + (cleanQuery ? '?' + cleanQuery : '') + (cleanHash ? '#' + cleanHash : '');
         window.history.replaceState({}, '', cleanUrl);
       }
+
       document.getElementById('oneClickToggle').checked = localStorage.getItem(ONECLICK_KEY) === '1';
       document.getElementById('shortcutShutdownUrl').textContent = window.location.origin + '/api/power/shutdown';
       document.getElementById('shortcutSleepUrl').textContent = window.location.origin + '/api/power/sleep';
@@ -325,6 +337,16 @@ self.addEventListener('fetch', (event) => {
       if (crd && /Android/i.test(navigator.userAgent || '')) {
         crd.href = 'intent://remotedesktop.google.com/access#Intent;scheme=https;package=com.google.chromeremotedesktop;S.browser_fallback_url=https%3A%2F%2Fremotedesktop.google.com%2Faccess;end';
         crd.removeAttribute('target');
+      }
+    }
+
+    async function fetchWithTimeout(url, options, timeoutMs = 8000) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        return await fetch(url, { ...options, signal: controller.signal });
+      } finally {
+        clearTimeout(timer);
       }
     }
 
@@ -370,12 +392,22 @@ self.addEventListener('fetch', (event) => {
       }
 
       try {
-        const res = await fetch('/api/status', { headers: { 'X-Auth-Token': token } });
+        const res = await fetchWithTimeout('/api/status', { headers: { 'X-Auth-Token': token } }, 8000);
         if (res.status === 401 || res.status === 429) {
           badge.textContent = '인증 실패';
           badge.className = 'badge off';
-          meta.textContent = '토큰이 올바르지 않습니다. 다시 입력해 주세요.';
+          meta.textContent = res.status === 429
+            ? '인증 실패 횟수가 많아 잠시 차단되었습니다. 5분 뒤 다시 시도하세요.'
+            : '토큰이 올바르지 않습니다. 다시 입력해 주세요.';
           toggleTokenPanel(true);
+          return;
+        }
+        if (!res.ok) {
+          badge.textContent = '⚠️ 연결 오류';
+          badge.className = 'badge off';
+          meta.textContent = (res.status === 502 || res.status === 530)
+            ? `PC 또는 터널이 오프라인 상태일 수 있습니다. (HTTP ${res.status})`
+            : `상태 조회 실패 (HTTP ${res.status})`;
           return;
         }
         const data = await res.json();
@@ -413,15 +445,20 @@ self.addEventListener('fetch', (event) => {
       }
 
       try {
-        const res = await fetch(path, {
+        const timeoutMs = path.includes('antigravity') ? 15000 : 8000;
+        const res = await fetchWithTimeout(path, {
           method: 'POST',
           headers: { 'X-Auth-Token': token }
-        });
-        const data = await res.json().catch(() => ({ message: '응답 해석 실패' }));
+        }, timeoutMs);
+        const data = await res.json().catch(() => ({ message: `HTTP ${res.status} 응답 오류` }));
+        if (res.status === 401) {
+          toggleTokenPanel(true);
+        }
         showToast(data.message || (res.ok ? '실행 완료' : '요청 실패'), res.ok && data.success !== false);
         if (refreshAfter) setTimeout(refreshStatus, 1800);
       } catch (e) {
-        showToast('요청 전송 실패: ' + e.message, false);
+        const msg = e.name === 'AbortError' ? '요청 시간이 초과되었습니다.' : e.message;
+        showToast('요청 전송 실패: ' + msg, false);
       }
     }
 

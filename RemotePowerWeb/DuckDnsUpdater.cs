@@ -39,7 +39,14 @@ public sealed class DuckDnsUpdater : BackgroundService
             var domain = _config.DuckDnsDomain.Replace(".duckdns.org", "", StringComparison.OrdinalIgnoreCase).Trim();
             var url = $"https://www.duckdns.org/update?domains={Uri.EscapeDataString(domain)}&token={Uri.EscapeDataString(_config.DuckDnsToken.Trim())}&ip=";
             var res = (await Http.GetStringAsync(url, token)).Trim();
-            _log($"[DuckDNS] 갱신 응답({domain}.duckdns.org): {res}");
+            if (string.Equals(res, "OK", StringComparison.OrdinalIgnoreCase))
+            {
+                _log($"[DuckDNS] 갱신 완료({domain}.duckdns.org): OK");
+            }
+            else
+            {
+                _log($"[DuckDNS 경고] 갱신 실패 응답({domain}.duckdns.org): {res}");
+            }
         }
         catch (Exception ex) when (!token.IsCancellationRequested)
         {

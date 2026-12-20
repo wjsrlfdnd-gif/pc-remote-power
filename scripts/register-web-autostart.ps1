@@ -5,7 +5,8 @@
 #>
 param(
     [string]$TargetUser = "",
-    [string]$AntigravityExe = ""
+    [string]$AntigravityExe = "",
+    [switch]$AllowPublicProfile
 )
 
 $ErrorActionPreference = 'Stop'
@@ -83,17 +84,24 @@ try {
     $cfg = Get-Content -Path $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
     $port = [int]$cfg.ListenPort
     if ($port -lt 1024 -or $port -gt 65535) { $port = 18080 }
+    $listenAddr = if ($cfg.ListenAddress) { $cfg.ListenAddress.ToString().Trim() } else { "" }
 
     Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-    New-NetFirewallRule `
-        -DisplayName $ruleName `
-        -Direction Inbound `
-        -Action Allow `
-        -Protocol TCP `
-        -LocalPort $port `
-        -Profile Private,Public `
-        -Description "RemotePowerWeb 모바일 원클릭 전원 제어 서버 인바운드 허용" | Out-Null
-    Write-Host "[방화벽 완료] TCP $port 포트 인바운드 허용됨" -ForegroundColor Green
+    if ($listenAddr -eq "127.0.0.1" -or $listenAddr -eq "::1") {
+        Write-Host "[방화벽 생략] ListenAddress($listenAddr)가 로컬 전용이므로 외부 방화벽 규칙을 열지 않습니다." -ForegroundColor Green
+    }
+    else {
+        $profiles = if ($AllowPublicProfile) { @("Private", "Public") } else { @("Private") }
+        New-NetFirewallRule `
+            -DisplayName $ruleName `
+            -Direction Inbound `
+            -Action Allow `
+            -Protocol TCP `
+            -LocalPort $port `
+            -Profile $profiles `
+            -Description "RemotePowerWeb 모바일 원클릭 전원 제어 서버 인바운드 허용" | Out-Null
+        Write-Host "[방화벽 완료] TCP $port 포트 인바운드 허용됨 (Profile=$($profiles -join ','))" -ForegroundColor Green
+    }
 
     if ($null -ne (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue)) {
         Unregister-ScheduledTask -TaskName $taskName -Confirm:$false

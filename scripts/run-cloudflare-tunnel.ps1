@@ -12,14 +12,26 @@ $configPath = Join-Path $projectRoot "tunnel-config.json"
 $logDir = Join-Path $projectRoot "logs"
 $logPath = Join-Path $logDir "cloudflare-tunnel.log"
 $urlFilePath = Join-Path $logDir "cloudflare-tunnel-url.txt"
-$pwaBaseUrl = "https://wjsrlfdnd-gif.github.io/pc-remote-power/"
+$defaultPwaBaseUrl = "https://wjsrlfdnd-gif.github.io/pc-remote-power/"
+$maxLogBytes = 2 * 1024 * 1024
 
 if (-not (Test-Path $logDir)) {
     New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 }
 
+function Rotate-TunnelLogIfNeeded {
+    try {
+        if ((Test-Path $logPath) -and ((Get-Item $logPath).Length -gt $maxLogBytes)) {
+            Copy-Item -Path $logPath -Destination "$logPath.old" -Force
+            Set-Content -Path $logPath -Value "" -Encoding UTF8
+        }
+    }
+    catch {}
+}
+
 function Write-TunnelLog {
     param([string]$Message)
+    Rotate-TunnelLogIfNeeded
     $line = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $Message"
     Add-Content -Path $logPath -Value $line -Encoding UTF8
 }
@@ -122,6 +134,7 @@ $pcName = if ($cfg.PcDisplayName) { $cfg.PcDisplayName.ToString().Trim() } else 
 $token = if ($cfg.TunnelToken) { $cfg.TunnelToken.ToString().Trim() } else { "" }
 $publicUrl = if ($cfg.PublicUrl) { $cfg.PublicUrl.ToString().Trim().TrimEnd('/') } else { "" }
 $webhookUrl = if ($cfg.NotifyWebhookUrl) { $cfg.NotifyWebhookUrl.ToString().Trim() } else { "" }
+$pwaBaseUrl = if ($cfg.PwaBaseUrl -and -not [string]::IsNullOrWhiteSpace($cfg.PwaBaseUrl.ToString())) { $cfg.PwaBaseUrl.ToString().Trim() } else { $defaultPwaBaseUrl }
 
 $cfExe = Find-CloudflaredExe -ConfiguredPath $cfg.CloudflaredPath
 if (-not $cfExe) {
@@ -138,50 +151,84 @@ if ($mode -eq "token") {
         $pwaLink = "${pwaBaseUrl}?server=$([Uri]::EscapeDataString($publicUrl))&mode=direct&name=$([Uri]::EscapeDataString($pcName))"
         [System.IO.File]::WriteAllText($urlFilePath, "$publicUrl`r`n$pwaLink`r`n", (New-Object System.Text.UTF8Encoding($false)))
     }
-    Write-TunnelLog "Named Tunnel 시작: $cfExe"
-    & $cfExe tunnel --no-autoupdate run --token $token *>> $logPath
-    exit $LASTEXITCODE
+    while ($true) {
+        Rotate-TunnelLogIfNeeded
+        Write-TunnelLog "Named Tunnel 시작: $cfExe"
+        & $cfExe tunnel --no-autoupdate run --token $token *>> $logPath
+        $exitCode = $LASTEXITCODE
+        Write-TunnelLog "[경고] Named Tunnel 종료(코드 $exitCode) — 5초 후 자동 재연결합니다..."
+        Start-Sleep -Seconds 5
+    }
 }
-
-Write-TunnelLog "Quick Tunnel 시작: http://127.0.0.1:$port"
-$psi = New-Object System.Diagnostics.ProcessStartInfo
-$psi.FileName = $cfExe
-$psi.Arguments = "tunnel --no-autoupdate --url http://127.0.0.1:$port"
-$psi.UseShellExecute = $false
-$psi.CreateNoWindow = $true
-$psi.RedirectStandardOutput = $false
-$psi.RedirectStandardError = $true
-
-$proc = New-Object System.Diagnostics.Process
-$proc.StartInfo = $psi
-$null = $proc.Start()
 
 $lastUrl = ""
 $regex = [regex]'https://[a-z0-9-]+\.trycloudflare\.com'
 
-while (-not $proc.HasExited) {
-    $line = $proc.StandardError.ReadLine()
-    if ($null -eq $line) {
-        Start-Sleep -Milliseconds 200
-        continue
-    }
-    Add-Content -Path $logPath -Value $line -Encoding UTF8
-    $m = $regex.Match($line)
-    if ($m.Success) {
-        $found = $m.Value.TrimEnd('/')
-        if ($found -ne $lastUrl) {
-            $lastUrl = $found
-            $pwaLink = "${pwaBaseUrl}?server=$([Uri]::EscapeDataString($found))&mode=direct&name=$([Uri]::EscapeDataString($pcName))"
-            if (-not [string]::IsNullOrWhiteSpace($syncTopic)) {
-                $pwaLink = "$pwaLink&sync=$([Uri]::EscapeDataString($syncTopic))"
-            }
-            [System.IO.File]::WriteAllText($urlFilePath, "$found`r`n$pwaLink`r`n", (New-Object System.Text.UTF8Encoding($false)))
-            Write-TunnelLog "[Quick Tunnel 준비 완료] $found"
-            Publish-SyncUrl -SyncTopic $syncTopic -PublicUrl $found -PcName $pcName
-            Send-TunnelWebhook -WebhookUrl $webhookUrl -PcName $pcName -PublicUrl $found -PwaLink $pwaLink
+while ($true) {
+    Rotate-TunnelLogIfNeeded
+    Write-TunnelLog "Quick Tunnel 시작: http://127.0.0.1:$port"
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $cfExe
+    $psi.Arguments = "tunnel --no-autoupdate --url http://127.0.0.1:$port"
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+
+    $outQueue = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+    $outHandler = {
+        param($sender, $eventArgs)
+        if ($null -ne $eventArgs.Data) {
+            $Event.MessageData.Enqueue($eventArgs.Data)
         }
     }
-}
+    $outSub = Register-ObjectEvent -InputObject $proc -EventName OutputDataReceived -Action $outHandler -MessageData $outQueue
+    $errSub = Register-ObjectEvent -InputObject $proc -EventName ErrorDataReceived -Action $outHandler -MessageData $outQueue
 
-$proc.WaitForExit()
-exit $proc.ExitCode
+    try {
+        $null = $proc.Start()
+        $proc.BeginOutputReadLine()
+        $proc.BeginErrorReadLine()
+
+        while (-not $proc.HasExited -or -not $outQueue.IsEmpty) {
+            $line = $null
+            if ($outQueue.TryDequeue([ref]$line)) {
+                Rotate-TunnelLogIfNeeded
+                Add-Content -Path $logPath -Value $line -Encoding UTF8
+                $m = $regex.Match($line)
+                if ($m.Success) {
+                    $found = $m.Value.TrimEnd('/')
+                    if ($found -ne $lastUrl) {
+                        $lastUrl = $found
+                        $pwaLink = "${pwaBaseUrl}?server=$([Uri]::EscapeDataString($found))&mode=direct&name=$([Uri]::EscapeDataString($pcName))"
+                        if (-not [string]::IsNullOrWhiteSpace($syncTopic)) {
+                            $pwaLink = "$pwaLink&sync=$([Uri]::EscapeDataString($syncTopic))"
+                        }
+                        [System.IO.File]::WriteAllText($urlFilePath, "$found`r`n$pwaLink`r`n", (New-Object System.Text.UTF8Encoding($false)))
+                        Write-TunnelLog "[Quick Tunnel 준비 완료] $found"
+                        Publish-SyncUrl -SyncTopic $syncTopic -PublicUrl $found -PcName $pcName
+                        Send-TunnelWebhook -WebhookUrl $webhookUrl -PcName $pcName -PublicUrl $found -PwaLink $pwaLink
+                    }
+                }
+            }
+            else {
+                Start-Sleep -Milliseconds 150
+            }
+        }
+        $proc.WaitForExit()
+        Write-TunnelLog "[경고] Quick Tunnel 종료(코드 $($proc.ExitCode)) — 5초 후 자동 재연결합니다..."
+    }
+    finally {
+        Unregister-Event -SourceIdentifier $outSub.Name -ErrorAction SilentlyContinue
+        Unregister-Event -SourceIdentifier $errSub.Name -ErrorAction SilentlyContinue
+        Remove-Job -Id $outSub.Id -Force -ErrorAction SilentlyContinue
+        Remove-Job -Id $errSub.Id -Force -ErrorAction SilentlyContinue
+        if ($null -ne $proc) { $proc.Dispose() }
+    }
+
+    Start-Sleep -Seconds 5
+}
